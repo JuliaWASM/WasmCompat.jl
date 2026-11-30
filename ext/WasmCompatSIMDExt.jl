@@ -25,8 +25,14 @@ Differences from native SIMD.jl, by design:
   the lanes left to right, where LLVM may associate in any order: the last bits can differ;
 - `fmuladd` is `muladd`, fused or not as WebAssembly computes it (core WebAssembly has no fused
   multiply-add), and `fma` is Julia's `fma`, exact as natively;
-- there is no SIMD128: each lane is a scalar operation. A loop over `Vec`s computes what it
-  computes natively, at scalar speed (for PureBLAS's kernels, 20-40× below native).
+- SIMD128 only for vectors of 16 bytes of floats (`Vec{2,Float64}`, `Vec{4,Float32}`) and for
+  `Vec{2,Float32}`: their `+`, `-`, `*`, `/`, negation, `abs`, `sqrt`, `muladd`, `vload` and
+  `vstore` are WasmCodegen's `SIMD128` operations, which compile to `v128` instructions
+  (`f64x2.add`, ...). `muladd` is unfused (`f64x2.mul` and `f64x2.add`) unless the program is
+  compiled with `Config(relaxed_simd = true)` (`relaxed_madd`, fused where the hardware has FMA).
+  Every other operation, and every other vector type, is a scalar operation per lane: it
+  computes what it computes natively, at scalar speed (for PureBLAS's kernels, 20-40× below
+  native).
 """
 module WasmCompatSIMDExt
 
@@ -104,8 +110,18 @@ end
 ## Binary float intrinsics (minnum/maxnum: the operand that is not NaN; minimum/maximum: NaN wins)
 _minnum(a, b) = isnan(a) ? b : isnan(b) ? a : min(a, b)
 _maxnum(a, b) = isnan(a) ? b : isnan(b) ? a : max(a, b)
+# (`pow` of a negative base and an exponent that is not an integer is libm's NaN, or its limit for -Inf; Julia's `^` throws)
+function _pow(x::T, y::T) where {T}
+    # (a base of ±0: its sign for an odd integer exponent, which Julia's `^` loses for a large one)
+    if x == 0 && y != 0 && !isnan(y)
+        z = isinteger(y) && !isinteger(y / 2) ? x : zero(T)
+        return y < 0 ? inv(z) : z
+    end
+    (x < 0 && isfinite(y) && !isinteger(y)) || return x ^ y
+    return isfinite(x) ? T(NaN) : y < 0 ? zero(T) : T(Inf)
+end
 for (f, g) in ((:minnum, :_minnum), (:maxnum, :_maxnum), (:minimum, :min), (:maximum, :max),
-               (:copysign, :copysign), (:pow, :^))
+               (:copysign, :copysign), (:pow, :_pow))
     @eval @lane @inline SI.$f(x::LVec{N,T}, y::LVec{N,T}, ::F = nothing) where {N, T <: FT, F <: SI.FPFlags} = _m2($g, x, y)
 end
 for (f, g) in ((:fma, :fma), (:fmuladd, :muladd))
@@ -220,20 +236,79 @@ end
     ntuple(k -> VecElement(k == Int(i) + 1 ? v : x[k].value), Val(N))
 @lane @inline SI.constantvector(v::T, ::Type{LVec{N,T}}) where {N, T} = ntuple(_ -> VecElement(v), Val(N))
 @inline _lane(x, y, ::Val{N}, j) where {N} = j < N ? x[j + 1].value : y[j - N + 1].value
+# (an `:undef` index is a lane of any value natively: here the first of `x`; another index is an `Integer`,
+# as SIMD.jl asserts)
+@inline _index(i) = i === :undef ? 0 : Int(i::Integer)
 @lane @inline SI.shufflevector(x::LVec{N,T}, y::LVec{N,T}, ::Val{I}) where {N, T, I} =
-    ntuple(k -> VecElement(_lane(x, y, Val(N), Int(I[k]))), Val(length(I)))
+    ntuple(k -> VecElement(_lane(x, y, Val(N), _index(I[k]))), Val(length(I)))
+# (one vector: the second is undefined natively, so a lane of it is a lane of any value, here of `x`)
 @lane @inline SI.shufflevector(x::LVec{N,T}, ::Val{I}) where {N, T, I} =
-    ntuple(k -> VecElement(x[Int(I[k]) + 1].value), Val(length(I)))
+    ntuple(k -> VecElement(_lane(x, x, Val(N), _index(I[k]))), Val(length(I)))
 
 ## Conversions
-for f in (:fptrunc, :fpext, :fptoui, :fptosi, :uitofp, :sitofp)
+for f in (:fptrunc, :fpext, :uitofp, :sitofp)
     @eval @lane @inline SI.$f(::Type{LVec{N,T2}}, x::LVec{N,T1}) where {N, T1, T2} = _m1(a -> T2(a), x)
+end
+# (toward zero, as LLVM's; `T2(a)` throws for a value that is not an integer. The intrinsic is signed or unsigned,
+# whatever `T2` is, and `T2` gets the integer's bits: of a `Bool`, the lowest, the one Julia reads of the native byte)
+for (f, int) in ((:fptoui, :_uint), (:fptosi, :_sint))
+    @eval @lane @inline SI.$f(::Type{LVec{N,T2}}, x::LVec{N,T1}) where {N, T1, T2} = _m1(a -> unsafe_trunc($int(T2), a) % T2, x)
 end
 @lane @inline SI.trunc(::Type{LVec{N,T2}}, x::LVec{N,T1}) where {N, T1 <: IT, T2 <: IT} = _m1(a -> a % T2, x)
 @lane @inline SI.zext(::Type{LVec{N,T2}}, x::LVec{N,T1}) where {N, T1 <: IT, T2 <: IT} = _m1(a -> unsigned(a) % T2, x)
 @lane @inline SI.sext(::Type{LVec{N,T2}}, x::LVec{N,T1}) where {N, T1 <: IT, T2 <: IT} = _m1(a -> signed(a) % T2, x)
-@lane @inline SI.bitcast(::Type{LVec{N,T1}}, x::LVec{N,T2}) where {N, T1, T2} = _m1(a -> reinterpret(T1, a), x)
-@lane @inline SI.bitcast(::Type{T1}, x::T2) where {T1 <: Union{FT, IT}, T2 <: Union{FT, IT}} = reinterpret(T1, x)
+# (a `Bool` is the lowest bit of its byte, the one Julia reads of the native byte: the other bits, which the native byte
+# keeps, are not in a `Bool` here)
+@inline _cast(::Type{T1}, a) where {T1} = reinterpret(T1, a)
+@inline _cast(::Type{Bool}, a) = isodd(a % UInt8)
+# The checks of SIMD.jl's one `bitcast`, in its order: the sizes of the Julia types, a vector's with its padding
+# (ArgumentError); the lane types, of the source first, which are those it has an LLVM type for (another, a pointer
+# or a vector, is its KeyError); and the bits, where the native error is LLVM's, for its invalid bitcast (as for 3 lanes of UInt8
+# and a UInt32, of one padded size)
+@inline _lane_type(::Type{LVec{N,T}}) where {N, T} = T
+@inline _lane_type(::Type{T}) where {T} = T
+@inline _llvm_type(::Type{T}) where {T <: Union{FT, IT, Int128, UInt128}} = nothing
+@noinline _llvm_type(::Type{T}) where {T} = throw(KeyError(T))
+@inline function _bitcast_check(::Type{T1}, ::Type{T2}) where {T1, T2}
+    sizeof(T1) == sizeof(T2) || _bitcast_size(T1, T2)
+    _llvm_type(_lane_type(T2)); _llvm_type(_lane_type(T1))
+    _bytes(T1) == _bytes(T2) || _bitcast_size(T1, T2)
+    return nothing
+end
+@lane @inline SI.bitcast(::Type{LVec{N,T1}}, x::LVec{N,T2}) where {N, T1, T2} =
+    (_bitcast_check(LVec{N,T1}, LVec{N,T2}); _m1(a -> _cast(T1, a), x))
+@lane @inline SI.bitcast(::Type{T1}, x::T2) where {T1 <: Union{FT, IT}, T2 <: Union{FT, IT}} =
+    (_bitcast_check(T1, T2); _cast(T1, x))
+@noinline function _bitcast_size(T1, T2)
+    sizeof(T1) == sizeof(T2) && error("invalid bitcast from $T2 ($(8 * _bytes(T2)) bits) to $T1 ($(8 * _bytes(T1)) bits)")
+    throw(ArgumentError("size of conversion type ($T1: $(8 * sizeof(T1))) must be equal to the vector type ($T2: $(8 * sizeof(T2)))"))
+end
+# to another number of lanes, or between a vector and a scalar: the same bytes, lanes in memory order
+# (little-endian, as on every platform WasmCodegen and SIMD.jl's tests know)
+_uint(::Type{T}) where {T} = sizeof(T) == 1 ? UInt8 : sizeof(T) == 2 ? UInt16 : sizeof(T) == 4 ? UInt32 :
+    sizeof(T) == 8 ? UInt64 : UInt128
+_sint(::Type{T}) where {T} = signed(_uint(T))
+@inline _byte(x::LVec{N,T}, j::Int) where {N, T} =
+    (reinterpret(_uint(T), x[j ÷ sizeof(T) + 1].value) >> (8 * (j % sizeof(T)))) % UInt8
+@inline function _from_bytes(::Type{T1}, x::LVec, k::Int) where {T1}
+    U = _uint(T1)
+    u = zero(U)
+    for b in 0:sizeof(T1)-1
+        u |= U(_byte(x, k * sizeof(T1) + b)) << (8 * b)
+    end
+    return _cast(T1, u)
+end
+@inline _bytes(::Type{LVec{N,T}}) where {N, T} = N * sizeof(T)
+@inline _bytes(::Type{T}) where {T} = sizeof(T)
+@inline function _bitcast(::Type{LVec{N1,T1}}, x::LVec{N2,T2}) where {N1, T1, N2, T2}
+    return ntuple(k -> VecElement(_from_bytes(T1, x, k - 1)), Val(N1))
+end
+@lane @inline SI.bitcast(::Type{LVec{N1,T1}}, x::LVec{N2,T2}) where {N1, T1, N2, T2} =
+    (_bitcast_check(LVec{N1,T1}, LVec{N2,T2}); _bitcast(LVec{N1,T1}, x))
+@lane @inline SI.bitcast(::Type{LVec{N,T1}}, x::T2) where {N, T1, T2 <: Union{FT, IT, Int128, UInt128}} =
+    (_bitcast_check(LVec{N,T1}, T2); _bitcast(LVec{N,T1}, (VecElement(x),)))
+@lane @inline SI.bitcast(::Type{T1}, x::LVec{N,T2}) where {N, T1 <: Union{FT, IT, Int128, UInt128}, T2} =
+    (_bitcast_check(T1, LVec{N,T2}); _bitcast(LVec{1,T1}, x)[1].value)
 
 ## Horizontal reductions (left to right; see the module's documentation)
 @inline _red(f, x::LVec{N}) where {N} = (s = x[1].value; for i in 2:N; s = f(s, x[i].value); end; s)
@@ -249,12 +324,33 @@ for (f, g) in ((:reduce_and, :&), (:reduce_or, :|), (:reduce_mul, :*), (:reduce_
 end
 @lane @inline SI.reduce_add(x::LVec{N,Bool}) where {N} = (s = 0; for i in 1:N; s += x[i].value; end; s)
 @lane @inline function SI.bitmask(x::LVec{N,Bool}) where {N}
+    N > 128 && throw(ArgumentError("vector length $N must be <= 128"))
     U = N <= 8 ? UInt8 : N <= 16 ? UInt16 : N <= 32 ? UInt32 : N <= 64 ? UInt64 : UInt128
     m = zero(U)
     for i in 1:N
         m |= U(x[i].value) << (i - 1)
     end
     return m
+end
+
+## SIMD128: the vectors WasmCodegen's `SIMD128` operations take compile to v128 instructions
+## (natively, and as `lane_<name>`, they are the same operations lane by lane)
+const S128 = WasmCodegen.SIMD128
+for V in (S128.F64x2, S128.F32x4, S128.F32x2)
+    T = eltype(V).parameters[1]
+    for (f, g) in ((:fadd, :add), (:fsub, :sub), (:fmul, :mul), (:fdiv, :div))
+        @eval @lane @inline SI.$f(x::$V, y::$V, ::F = nothing) where {F <: SI.FPFlags} = S128.$g(x, y)
+    end
+    @eval begin
+        @lane @inline SI.fneg(x::$V, ::F = nothing) where {F <: SI.FPFlags} = S128.neg(x)
+        @lane @inline SI.fabs(x::$V) = S128.abs(x)
+        @lane @inline SI.sqrt(x::$V) = S128.sqrt(x)
+        @lane @inline SI.fmuladd(a::$V, b::$V, c::$V) = S128.muladd(a, b, c)
+        @lane @inline SI.load(::Type{$V}, p::Ptr{$T}, ::Val{Al} = Val(false), ::Val{Te} = Val(false)) where {Al, Te} =
+            S128.vload($V, p)
+        @lane @inline SI.store(x::$V, p::Ptr{$T}, ::Val{Al} = Val(false), ::Val{Te} = Val(false)) where {Al, Te} =
+            (S128.vstore(x, p); nothing)
+    end
 end
 
 end # module

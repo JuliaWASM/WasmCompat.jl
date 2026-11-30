@@ -18,15 +18,17 @@ Differences from the native default logger, by design:
 - the logger is fixed: `with_logger` and `global_logger` are not consulted, the minimum level is
   `Info` and `JULIA_DEBUG` is ignored (`@debug` prints nothing);
 - an exception logged with its backtrace (`exception = (err, bt)`) is shown without the backtrace;
+- `maxlog` is not counted for a call given an `_id` that is neither a `Symbol` nor a `String`;
 - every value is shown as a value of a type not known at compile time (the macros pass them as
   `Any`): of one of the types of `show_any` below (strings, symbols, numbers, versions, UUIDs),
   or an exception (`WasmCompat.showerror_hook`, then WasmCodegen's `Runtime.showerror_any`);
   another, vectors included, is shown as `(a value of type T)`. The methods of this module only
   run in Wasm (natively the logger is never current).
 - a log call whose key-value pairs include a value of a type not known at compile time (a
-  caught `err` without a type assertion) builds a tuple of abstract type, which WasmCodegen does
-  not compile (a limit of the code generator, not of this extension; native trim compiles it):
-  assert the type at the call (`exception = err::MyError`) or pass a value of a concrete type.
+  caught `err` without a type assertion) doesn't compile: its keyword pairs, `Base.Pairs{Symbol}`
+  of a `NamedTuple` with an abstract field type, are made by a call on a type known only at run
+  time (a limit of the code generator; native trim compiles it). Assert the type at the call
+  (`exception = err::MyError`) or pass a value of a concrete type.
 """
 module WasmCompatLoggingExt
 
@@ -50,11 +52,16 @@ Base.Experimental.@overlay WasmCodegen.Runtime.WASM_METHODS function Base.CoreLo
     return std_level >= Info ? LOGGER[] : nothing
 end
 
-Base.CoreLogging.shouldlog(::WasmStderrLogger, level, _module, group, id) = true
+# (as ConsoleLogger: a call whose `maxlog` is used up builds neither its message nor its values)
+Base.CoreLogging.shouldlog(::WasmStderrLogger, level, _module, group, id) = !(id isa LogId) || get(MAXLOG, id, 1) > 0
 Base.CoreLogging.min_enabled_level(logger::WasmStderrLogger) = logger.min_level
 Base.CoreLogging.catch_exceptions(::WasmStderrLogger) = true
 
-const MAXLOG = Dict{Symbol, Int}()
+# `maxlog` is counted for the ids the macros make (a `Symbol`) and for a `String` given as `_id`.
+# (ConsoleLogger's `Dict{Any, Int}` counts an id of any type: its `hash` is not a call known at
+# compile time. A call with an `_id` of another type is not limited.)
+const LogId = Union{Symbol, String}
+const MAXLOG = Dict{LogId, Int}()
 
 # (the macros call this; its arguments are specialized on, unlike `handle_message`'s)
 function Base.CoreLogging.handle_message_nothrow(::WasmStderrLogger, level::LogLevel, message, _module, group, id,
@@ -95,7 +102,7 @@ function log_record(io::IO, level::LogLevel, @nospecialize(message), @nospeciali
         @nospecialize(file), @nospecialize(line), kwargs::NamedTuple)
     if haskey(kwargs, :maxlog)
         maxlog = kwargs.maxlog
-        if maxlog isa Core.BuiltinInts && id isa Symbol
+        if maxlog isa Core.BuiltinInts && id isa LogId
             remaining = get!(MAXLOG, id, Int(maxlog))
             remaining == 0 && return false
             MAXLOG[id] = remaining - 1
@@ -237,28 +244,10 @@ function show_any(io::IO, @nospecialize(x))
 end
 
 # `showerror(io, e)` of an exception of a type not known at compile time: the program's
-# (`WasmCompat.showerror_hook`), then WasmCodegen's `Runtime.showerror_any` where the runtime has
-# it, else the common exceptions of Base whose message is text
-const RUNTIME_SHOWERROR = isdefined(WasmCodegen.Runtime, :showerror_any)
+# (`WasmCompat.showerror_hook`), then WasmCodegen's `Runtime.showerror_any`
 function showerror_any(io::IO, @nospecialize(e))
     WasmCompat.showerror_hook(io, e) && return nothing
-    @static if RUNTIME_SHOWERROR
-        WasmCodegen.Runtime.showerror_any(io, e)
-    else
-        if e isa ErrorException
-            print(io, message_text(e.msg))
-        elseif e isa ArgumentError
-            print(io, "ArgumentError: ", message_text(e.msg))
-        elseif e isa AssertionError
-            print(io, "AssertionError: ", message_text(e.msg))
-        elseif e isa SystemError
-            print(io, "SystemError: ", message_text(e.prefix), ": ", Libc.strerror(e.errnum))
-        elseif e isa Base.IOError
-            print(io, "IOError: ", message_text(e.msg))
-        else
-            print(io, "(an exception of type ", typeof(e), ")")
-        end
-    end
+    WasmCodegen.Runtime.showerror_any(io, e)
     return nothing
 end
 

@@ -179,7 +179,8 @@ function twin(c::Code)
         pat = malloc(UInt32(max(n, 1)))
         GC.@preserve c copyin!(pat, pointer(c.pattern), n)
         s = scratch()
-        c.twin = pcre2_compile(pat, UInt32(n), c.options & ~MATCH_INVALID_UTF, s, s + UInt32(4))
+        # (MATCH_INVALID_UTF alone is UTF mode: the twin keeps the mode, not only the pattern's own UTF flag)
+        c.twin = pcre2_compile(pat, UInt32(n), (c.options & ~MATCH_INVALID_UTF) | UTF, s, s + UInt32(4))
         free(pat)
         c.twin_state = c.twin == 0 ? Int8(-1) : Int8(1)
     end
@@ -391,8 +392,6 @@ function WasmCompat.pcre2_module()
 end
 
 function WasmCompat.pcre2_config(config::WasmCodegen.Config; check_version::Bool = true)
-    hasfield(WasmCodegen.Config, :import_libraries) && hasfield(WasmCodegen.Config, :foreign_functions) ||
-        error("WasmCompat: the PCRE2 backend needs WasmCodegen's Config(foreign_functions) and Config(import_libraries)")
     config.host === :wasi ||
         throw(ArgumentError("WasmCompat.pcre2_config: the PCRE2 module is a host import, for Config(host = :wasi)"))
     if check_version

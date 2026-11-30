@@ -1,6 +1,6 @@
 # WasmCompat.jl
 
-Julia's standard library for [WasmCodegen.jl](https://github.com/gbaraldi/WasmCodegen.jl)'s closed world.
+Julia's standard library for [WasmCodegen.jl](https://github.com/JuliaWASM/WasmCodegen.jl)'s closed world.
 
 WasmCodegen compiles a Julia program to WebAssembly (Wasm GC) the way `juliac --trim` compiles it
 natively: every call must be resolvable at compile time. Some standard library code is not, either
@@ -34,16 +34,20 @@ standard library's own methods.
 | `WasmCompatTarExt` | Tar | Callbacks (`predicate`, `callback`, `emit`) specialized on, so calling them is static. `check_version_field` without a regex. | JuliaIO/Tar.jl#206 (the same specializations) |
 | `WasmCompatArgToolsExt` | ArgTools | Callbacks specialized on. `arg_read`/`arg_write` of a path call `open` without a keyword splat. | JuliaIO/ArgTools.jl#46 |
 | `WasmCompatArtifactsExt` | Artifacts | `Overrides.toml` tables parsed in a loop, without a generator whose element type is the abstract `Pair{String}`. | |
+| `WasmCompatMsgPackExt` | MsgPack | `MsgPack.pack` of values in abstractly typed places (a `Dict{String,Any}` message): each value is told apart by `isa` over common types, then packed by MsgPack's own methods, so the bytes are identical. `invalid_pack`'s error names types, not values. Only packing. | JuliaIO/MsgPack.jl#76 (the error message); the dispatch on run-time types also fails `juliac --trim=safe` natively |
 | `WasmCompatPCRE2Ext` | PCRE2_wasm_jll | Base's `Regex` on PCRE2 itself, compiled to WebAssembly: see *Regex* below. Opt-in, through `WasmCompat.pcre2_config`. | Needs WasmCodegen's `Config(foreign_functions)` and `Config(import_libraries)` |
 | `WasmCompatLibGit2Ext` | LibGit2_wasm_jll, LibGit2 | Julia's `LibGit2` on libgit2 itself, compiled to WebAssembly: see *Git* below. Opt-in, through `WasmCompat.libgit2_config`. | Needs WasmCodegen's `Config(foreign_functions)` and `Config(import_libraries)`; libgit2's WASI changes are proposed upstream |
-| `WasmCompatSIMDExt` | SIMD | SIMD.jl's intrinsics (each a `Base.llvmcall` of LLVM IR, which WasmCodegen does not compile) as the same operation on each lane, so code written with `SIMD.Vec` compiles as it is. Lane by lane: scalar speed, no SIMD128 (see *Differences*). | A SIMD128 lowering in WasmCodegen would replace the lanes for 16-byte vectors |
+| `WasmCompatSIMDExt` | SIMD | SIMD.jl's intrinsics (each a `Base.llvmcall` of LLVM IR, which WasmCodegen does not compile) as the same operation on each lane, so code written with `SIMD.Vec` compiles as it is. The arithmetic, `sqrt`, `muladd`, `vload` and `vstore` of `Vec{2,Float64}`, `Vec{4,Float32}` and `Vec{2,Float32}` are WasmCodegen's `SIMD128` operations (`v128` instructions); the rest is lane by lane, at scalar speed (see *Differences*). | — |
 | `WasmCompatBaseExt` | WasmCodegen alone | `Base.generating_output()` is `false`: a compiled program never writes a code cache. Every first call of a `Base.OncePerProcess` value reached it (through `__precompile__(false)`) and trapped. | Or `jl_generating_output` → 0 in WasmCodegen itself |
 
 The Tar and ArgTools overlays are the libraries' own definitions with `::Function` arguments made type
 parameters. `gen/specialize_callbacks.jl` generates them from the installed Julia's stdlib sources,
-one file per library version (`ext/TarExt/specialized_<version>.jl`). It checks that the printed code
-parses back to the same definitions. For a Tar or ArgTools version without a generated file, the
-extension warns and adds nothing.
+one file per library version and Julia minor version (`ext/TarExt/specialized_<version>_julia<minor>.jl`:
+Julia 1.12 and 1.13 both have Tar 1.10.0, with different sources). It checks that the printed code
+parses back to the same definitions, and `test/runtests.jl` that the committed files are what it
+generates. For a Tar or ArgTools without a generated file, the extension warns and adds no generated
+overlay; the directory of generated files is a dependency of its code cache, so a file generated
+afterwards is included at the next load.
 
 ### Interface for programs
 
@@ -68,7 +72,7 @@ WebAssembly as a separate module: [PCRE2_wasm_jll](https://github.com/pankgeorg/
 offsets are PCRE2's own. Unlike the other extensions, this one is opt-in, because the host must provide the module:
 
 ```julia
-using WasmCodegen, WasmCompat, PCRE2_wasm_jll    # PCRE2_wasm_jll: the PCRE2 of the compiling Julia (10.46 for 1.13.2)
+using WasmCodegen, WasmCompat, PCRE2_wasm_jll    # PCRE2_wasm_jll: the PCRE2 of the compiling Julia (10.47 for Julia 1.13.3 and later)
 config = WasmCompat.pcre2_config(WasmCodegen.Config(host = :wasi))
 WasmCodegen.compile([WasmCodegen.Entry(Program.main, (); name = "main")]; config)
 cp(WasmCompat.pcre2_module(), "libpcre2-8.wasm")   # deploy it with the program
@@ -95,7 +99,7 @@ The program copies patterns and subjects into the PCRE2 module's memory and copi
   frees its pattern only in one. A program that builds the same pattern repeatedly compiles it once.
 - **Size:** the PCRE2 module is 399 KB, 110 KB gzipped (PCRE2's whole 8-bit API; about 140 KB of it is Unicode
   tables). The program itself is no larger than with a host regex engine: the same regex workloads compile to
-  43 KB (15 KB gzipped), against 44 KB with the host-RegExp engine of gbaraldi/WasmCodegen.jl#35.
+  43 KB (15 KB gzipped), against 44 KB with the host-RegExp engine of JuliaWASM/WasmCodegen.jl#35.
 - **Speed** (Node 24, best of 5): about 5× native Julia (with its JIT) per match, about 12× on engine-bound
   matching, and about native on compiling patterns.
 - **Differs from native Julia:** an error PCRE2 detects only while matching can read differently, because the
@@ -105,7 +109,7 @@ The program copies patterns and subjects into the PCRE2 module's memory and copi
 ## Git
 
 Julia's `LibGit2` calls libgit2, a C library a WebAssembly module does not have. With `WasmCompatLibGit2Ext`,
-`LibGit2` runs on libgit2 itself (1.9.7, Julia 1.13.2's), compiled to WebAssembly as a separate module:
+`LibGit2` runs on libgit2 itself (1.9.7, Julia 1.13's), compiled to WebAssembly as a separate module:
 [LibGit2_wasm_jll](https://github.com/pankgeorg/LibGit2_wasm_jll.jl)'s `libgit2.wasm`. `LibGit2`'s Julia code
 runs, and so does its callers': Pkg's `GitTools`, `Types`, `Operations` and `Registry` unchanged clone, fetch,
 open repositories, resolve revisions, read trees and blobs, check out trees, reset, merge (fast-forward) and
@@ -142,11 +146,17 @@ arrays. A few overlays are closed-world forms of `LibGit2`'s own code (the objec
 
 - **No callbacks.** libgit2 calls no Julia function: remotes are public https (TLS is the host's) or local paths;
   a remote that asks for credentials is libgit2's `EAUTH` error ("remote authentication required but no callback
-  set"); transfer progress is not reported (Pkg's progress bar stays empty).
+  set"); transfer progress is not reported (Pkg's progress bar stays empty). What a caller asks for and cannot
+  have is an `ArgumentError`: a certificate check that is not null (a `:certificate_check` callback, or one in a
+  `FetchOptions`), `FetchOptions(proxy_opts)` with a proxy (not `PROXY_NONE` or the default) or `(custom_headers)`.
+  Dropped silently: of a clone's `CheckoutOptions`, all but the strategy.
 - **WASI preview 1:** no permission bits, so the module sets `core.filemode = false` for each repository it opens
   (a work tree is not dirty by mode), and the files git records as executable are made executable after a
-  checkout through the program's `chmod` (WasmCodegen's `julia_io` host extension; without it they stay
-  non-executable). No ssh, no credential helpers.
+  checkout (not a dry run) through the program's `chmod` (WasmCodegen's `julia_io` host extension; without it
+  they stay non-executable). These are not libgit2's own modes: every executable entry of the tree that is a
+  file in the work tree is made executable, also one the checkout did not write (unchanged under `CHECKOUT_SAFE`)
+  and whatever `CheckoutOptions(file_mode)`; `reset!` does so in the work tree, not in a `target_directory`.
+  No ssh, no credential helpers.
 - **Not in Wasm:** non-fast-forward `merge!`, `merge!` of FETCH_HEAD, `CheckoutOptions(paths)`. Pkg uses none.
 - **Node 24:** run Node with `--no-turbo-fast-api-calls`: a node:wasi call that allocates while on a JSPI stack can
   abort the process (`Check failed: isolate_->IsOnCentralStack()`). Bun needs no flag.
@@ -161,43 +171,50 @@ arrays. A few overlays are closed-world forms of `LibGit2`'s own code (the objec
   `WasmCompatTOMLExt.SCALAR_TYPES`, `TABLE_TYPES` or `ARRAY_TYPES` (the parser's own output and the
   common concrete containers), or one of `UUID`, `SHA1`, `VersionNumber`, `Nothing` or `Symbol`
   passed through the conversion function. Any other value is an error in Wasm.
+- **MsgPack:** inside an abstractly typed container (`Dict{String,Any}`, `Vector{Any}`, a field of
+  abstract type), a value must be of one of the types listed in `WasmCompatMsgPackExt.SCALAR_TYPES`,
+  `ARRAY_TYPES` or `MAP_TYPES` (MsgPack's scalars and the common concrete containers). Any other
+  value is an error in Wasm. A value whose type is concrete where it is packed is packed as natively,
+  whatever its type (structs with `msgpack_type` methods included). Only `pack` is covered. `unpack`
+  without a target type builds values whose types are known only at run time.
 - **Logging:** the logger is fixed. `with_logger` and `global_logger` are not consulted, the
   minimum level is `Info`, and `JULIA_DEBUG` is ignored. Exceptions are shown without backtraces.
+  `maxlog` is not counted for a call given an `_id` that is neither a `Symbol` nor a `String`.
   Values are shown if they are of a common type (strings, symbols, numbers, versions, UUIDs) or an
   exception; any other value, vectors included, is shown as `(a value of type T)`.
 - **Logging, a code-generator limit:** a log call whose key-value pairs include a value of a type
-  not known at compile time builds a tuple of abstract type in the caller. An example is a caught
-  `err` passed as it is: `@warn "..." exception = err`. WasmCodegen doesn't compile such a tuple
-  (`trim = :safe` reports "a tuple of abstract type Tuple{Any}"), although native trim does. Assert
-  the type at the call (`exception = err::MyError`) or pass a value of a concrete type.
+  not known at compile time, such as a caught `err` passed as it is (`@warn "..." exception = err`),
+  doesn't compile. The macro's keyword pairs, `Base.Pairs{Symbol}` of a
+  `NamedTuple{(:exception,), <:Tuple{Any}}`, are made by a call on a type known only at run time.
+  (The tuple itself compiles since JuliaWASM/WasmCodegen.jl#89.) Assert the type at the call
+  (`exception = err::MyError`) or pass a value of a concrete type.
 
 - **SIMD.jl:** a horizontal float reduction (`sum`, `prod` of a `Vec`) adds the lanes left to
   right, where LLVM may associate in any order, so its last bits can differ. `muladd` is computed as
   WebAssembly computes it (core WebAssembly has no fused multiply-add); `fma` is exact as natively.
-  Every lane is a scalar operation: a `Vec` loop computes what it computes natively, at scalar speed.
+  `Vec{2,Float64}`, `Vec{4,Float32}` and `Vec{2,Float32}` arithmetic, `sqrt`, `muladd`, `vload` and
+  `vstore` compile to SIMD128 (`v128`) instructions through WasmCodegen's `SIMD128`; their `muladd` is
+  unfused unless the program is compiled with `Config(relaxed_simd = true)`. Every other operation and
+  vector type is a scalar operation per lane: it computes what it computes natively, at scalar speed.
 
 ## Requirements and known limits
 
-- **Julia 1.13** (tested with 1.13.2). Julia 1.12 loads the package, but its overlays are untested there.
+- **Julia 1.13** (tested with 1.13.4). Julia 1.12 loads the package and its extensions, but nothing is tested
+  there, and less is covered: the TOML extension adds no overlays (they are written for Julia 1.13's
+  `Base.TOML.Printer`), the Tar and ArgTools extensions warn and add no generated overlay (none is generated from
+  1.12's sources), and `pcre2_config` and `libgit2_config` refuse the build (no PCRE2_wasm_jll or LibGit2_wasm_jll
+  is 1.12's PCRE2 10.44 or libgit2 1.9.0).
 - **WasmCodegen with `WASM_METHODS`.** `WASM_METHODS` and `@wasm_method` are internal to WasmCodegen
   today. Asking the maintainer to make them a supported interface for packages is part of the
   `Config(import_libraries)` discussion upstream.
-- **`verify = :error` does not pass yet.** WasmCodegen's juliac-equivalent verifier infers the
-  program with the native method tables, so it reports the standard library's original code as
-  unresolved even though the module contains the overlay instead. Build with `verify = :warn`.
-  A generic fix in WasmCodegen is under discussion. Code generation is unaffected: `trim = :safe`
-  reports 0 diagnostics.
+- **`verify = :error` passes** for the programs of `test/wasm/` (each build's verifier report is
+  clean): WasmCodegen's juliac-equivalent verifier infers overlaid methods with the module's own
+  inference (JuliaWASM/WasmCodegen.jl#60), so it no longer reports the standard library's original
+  code that the overlays replace.
 - **Overlays must not be constant.** WasmCodegen's inference still evaluates calls with constant
   arguments using the native methods (see `WasmCodegen.Runtime.@wasm_method`). Each overlay here
   therefore reads state or performs I/O. For example, the Logging extension reads its logger from a
   global rather than constructing it.
-- **`Tar.list` reads an undefined value at run time** (a null dereference, with no build diagnostic). `Tar.iterate_headers`,
-  which `Tar.list` runs, jumps into its `while` loop with `@goto` (an irreducible loop), and Base's `hasmethod` checks
-  of the callback are loops between that label and the use of the header. IRStructurizer, which WasmCodegen
-  structures functions with, takes such a nested loop for an entry of the irreducible one and carries the header
-  as undefined through it. This is a code-generation issue, not one of this package: with IRStructurizer fixed,
-  `tar.jl` is identical to native in Node and in Bun. `Tar.extract`, `read_tarball` and `tree_hash` do not use
-  `iterate_headers`.
 - **`Tar.extract` sets file modes**, so a program that extracts needs a host with file modes: WasmCodegen's
   `julia_io` host extension (`host_extensions = [:julia_io]`, `js/julia_io.mjs`'s path imports). Without it,
   `chmod` fails with ENOTSUP (WASI preview 1 has no modes) and `Tar.extract` throws an `IOError`.
@@ -228,13 +245,14 @@ filesystem (a browser's WASI shim must give both instances the same directory ob
   check against the regex; that every overlay is present; the PCRE2 configuration, module and version;
   and (`test/simd.jl`) each SIMD.jl lane overlay against SIMD.jl's own LLVM intrinsic, in floats and integers of
   every width, including NaNs, overflow and masks.
-- `test/wasm/` (needs Node 24 or Bun 1.4): one small program per extension (`simd.jl`: SIMD.jl `Vec` code and a `OncePerProcess`), compiled with `trim = :safe` (and
+- `test/wasm/` (needs Node 24 or Bun 1.4): one small program per extension (`simd.jl`: SIMD.jl `Vec` code and a `OncePerProcess`; `msgpack.jl`: `MsgPack.pack` of a `Dict{String,Any}` of mixed values), compiled with `trim = :safe` (and
   optimized by `wasm-opt -O3`) and run on `node:wasi` in Node or Bun (`WASM_RUNTIME=node|bun`, or both). `check.sh` diffs each program's output with native Julia's. With `PCRE2=1`, `regex.jl` (Base's
   Regex API, compile errors, PCRE-only constructs, Pkg's semver patterns on every `[compat]` range of the General
   registry, Tar's path checks) and `corpus.jl` (69 patterns through `eachmatch`, `keys` and `replace`) run on PCRE2.
   With `LIBGIT2=1 PCRE2=1`, `git.jl` runs the operations Pkg performs through `LibGit2` on repositories it makes
   (init/add!/commit, objects, trees and blobs, HEAD and branches, configuration, remotes, local and file:// clones,
-  fetch with Pkg's refspec, checkout into a directory, isdirty, reset!, fast-forward merge!, rebase!, errors);
+  fetch with Pkg's refspec, checkout into a directory, isdirty, reset!, fast-forward merge!, rebase!, errors;
+  with `check.sh git julia_io`, the modes of executable files after a checkout, a dry run and a `reset!`);
   with `NET=1 WASM_ENV=NET=1 WASMHOST_JS=<WasmHost.jl>/js/node` also a shallow https clone and an unshallow fetch.
 
 ## License
