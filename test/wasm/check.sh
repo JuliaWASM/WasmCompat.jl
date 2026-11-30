@@ -17,6 +17,8 @@ O=${OUT:-$D/out}/$n; W=$O/work; H=$O/home; mkdir -p "$O"
 # depot of the real home)
 if [ "${LIBGIT2:-0}" = 1 ]; then export JULIA_DEPOT_PATH=${JULIA_DEPOT_PATH:-$HOME/.julia:}; export HOME=$H; fi
 if [ "${NO_BUILD:-0}" != 1 ]; then
+  # (a build that exits 0 without writing the module leaves no module of an earlier run to compare)
+  rm -f "$O/$n.wasm" || { echo "check.sh: cannot remove $O/$n.wasm"; exit 2; }
   $JULIA --startup-file=no "$D/build.jl" "$D/$n.jl" "$O/$n.wasm" > "$O/build.log" 2>&1 || { tail -20 "$O/build.log"; exit 1; }
   rm -rf "$W"; mkdir -p "$W"
   [ "${LIBGIT2:-0}" = 1 ] && rm -rf "$H" && mkdir -p "$H"

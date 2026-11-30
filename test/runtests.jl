@@ -390,6 +390,12 @@ end
             code = run(pipeline(ignorestatus(stale); stdout = devnull, stderr = devnull)).exitcode
             chmod(o, 0o755)
             iszero(ccall(:geteuid, Cuint, ())) ? (@test_skip code == 2) : (@test code == 2)
+            # a build that exits 0 without writing the module: not a comparison with the module of an earlier run
+            rm(joinpath(o, "native.failed.txt"); force = true)
+            julia = joinpath(dir, "julia3"); write(julia, "#!/bin/sh\necho wasm\n"); chmod(julia, 0o755)
+            write(joinpath(o, "toml.wasm"), "")
+            nowrite = addenv(`bash $(joinpath(wasm, "check.sh")) toml`, "OUT" => dir, "JULIA" => julia, "NODE" => node, "WASM_RUNTIME" => "node")
+            @test run(pipeline(ignorestatus(nowrite); stdout = devnull, stderr = devnull)).exitcode == 2
         end
     end
 end
