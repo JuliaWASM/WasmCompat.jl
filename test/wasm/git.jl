@@ -9,6 +9,31 @@ module Prog
 
 using LibGit2
 
+# (native run) Julia's `LibGit2.RebaseOptions` (216 bytes) ends where libgit2 1.9's `git_rebase_options` has three
+# more fields (`commit_create_cb`, `signing_cb`, `payload`: 240 bytes), and `git_rebase_init` copies the whole C
+# struct from `LibGit2.GitRebase`'s `Ref(opts)`: natively those fields are whatever memory follows the Julia object,
+# and `git_rebase_commit` calls `commit_create_cb` when it is not null, a segfault that depends on GC timing. This
+# program passes the options with the three fields null. In Wasm, WasmCompatLibGit2Ext's overlay of this method is
+# compiled instead (it passes the scalar options, no struct), so the Wasm run is unchanged.
+struct RebaseOptionsC
+    opts::LibGit2.RebaseOptions
+    commit_create_cb::Ptr{Cvoid}
+    signing_cb::Ptr{Cvoid}
+    payload::Ptr{Cvoid}
+end
+function LibGit2.GitRebase(repo::LibGit2.GitRepo, branch::LibGit2.GitAnnotated, upstream::LibGit2.GitAnnotated;
+                           onto::Union{LibGit2.GitAnnotated, Nothing} = nothing,
+                           opts::LibGit2.RebaseOptions = LibGit2.RebaseOptions())
+    LibGit2.ensure_initialized()
+    out = Ref{Ptr{Cvoid}}(C_NULL)
+    err = ccall((:git_rebase_init, LibGit2.libgit2), Cint,
+                (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{RebaseOptionsC}),
+                out, repo, branch, upstream, onto === nothing ? C_NULL : onto,
+                Ref(RebaseOptionsC(opts, C_NULL, C_NULL, C_NULL)))
+    err < 0 && throw(LibGit2.Error.GitError(err))
+    return LibGit2.GitRebase(repo, out[])
+end
+
 const SIG = LibGit2.Signature("Tester", "tester@example.org", 1767225600, 0)
 
 w(io::IO, x::Union{String,SubString{String},Bool,Int,Int32,UInt32,Symbol}) = print(io, x)
