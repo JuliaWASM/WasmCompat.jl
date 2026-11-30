@@ -17,10 +17,10 @@ if compat
 end
 # (the program is compiled with the ARGS of a program run with no arguments, which is how run.mjs and check.sh's
 # native run start it: a compiled module has the ARGS of its build. The two paths are locals: a program may define
-# a global of any name, and may change ARGS or the directory. OUT is made absolute by `joinpath`, which leaves a
+# a global of any name (the two flags are locals too), and may change ARGS or the directory. OUT is made absolute by `joinpath`, which leaves a
 # `link/..` to the filesystem where `abspath` would take it textually. `Prog` is of a world later than this block's,
 # hence the `eval`.)
-let prog = abspath(ARGS[1]), out = joinpath(pwd(), ARGS[2]), dir = dirname(out)
+let prog = abspath(ARGS[1]), out = joinpath(pwd(), ARGS[2]), dir = dirname(out), pcre2 = pcre2, libgit2 = libgit2
     empty!(ARGS)
     include(prog)
     trim = Symbol(get(ENV, "TRIM", "safe")); verify = Symbol(get(ENV, "VERIFY", "warn"))
