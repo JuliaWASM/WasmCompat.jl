@@ -359,6 +359,10 @@ function mode_ops(io::IO, W::String)
     catch e
         err(io, "safe checkout over a directory that is a link to itself", e)
     end
+    # (the two links to themselves are not left in the work directory: a tool that walks it, as CI's artifact
+    # upload does, stops on them)
+    rm(exe; force = true)
+    rm(joinpath(dir, "sub"); force = true)
     close(t2)
     close(t); close(repo)
 end
